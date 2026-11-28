@@ -2,7 +2,7 @@ name: Release
 
 on:
   schedule:
-    - cron: '23 * * * *'
+    - cron: '23 9 * * *'  # daily, 09:23 UTC; Run workflow releases at once
   workflow_dispatch:
     inputs:
       force:
@@ -24,25 +24,29 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # GitHub turns off schedules in a repo with no commits for 60 days; enabling resets that.
-  keep-schedule:
-    if: github.event_name == 'schedule'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
+  # A one-CPU Linux job decides; the Windows build starts only when there is something to build.
+  plan:
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
     permissions:
+      contents: read
       actions: write
-    steps:
-      - env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/enable" || echo "::warning::Could not refresh the schedule"
-
-  release:
-    runs-on: windows-latest
-    timeout-minutes: 75
     defaults:
       run:
         shell: bash
+    outputs:
+      build: ${{ steps.plan.outputs.build }}
+      commit: ${{ steps.plan.outputs.commit }}
+      previous: ${{ steps.plan.outputs.previous }}
+      test: ${{ steps.plan.outputs.test }}
     steps:
+      # GitHub turns off schedules in a repo with no commits for 60 days; enabling resets that.
+      - name: Keep the schedule on
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/enable" || echo "::warning::Could not refresh the schedule"
+
       # A read-only deploy key on the private repo; nothing else of it is reachable from here.
       - uses: actions/checkout@v7
         with:
@@ -61,6 +65,7 @@ jobs:
           fi
           released=$(curl -fsSL "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/latest.json" 2>/dev/null | jq -r '.commit // empty' || true)
           echo "previous=$released" >>"$GITHUB_OUTPUT"
+          echo "commit=$main" >>"$GITHUB_OUTPUT"
           build=true
           if [[ ! -f tools/release/build-installer.sh ]]; then
             echo "::notice::This commit has no installer script yet; nothing to build."
@@ -71,47 +76,70 @@ jobs:
             echo "Main is already released."
             build=false
           elif [[ -n $released ]] && git cat-file -e "$released^{commit}" 2>/dev/null \
-               && ! git diff --name-only "$released" HEAD | grep -qE '^(desktop/|vision/|exp_tracker/|quest/|niadb/|navigation/|requirements-widget\.txt|tools/release/)'; then
+               && ! git diff --name-only "$released" HEAD | grep -E '^(desktop/|vision/|exp_tracker/|quest/|niadb/|navigation/|requirements-widget\.txt|tools/release/)' >/dev/null; then
             # Only tests, tools or docs changed: players would download the same widget.
             echo "Nothing players run has changed since the last release."
             build=false
           fi
           echo "build=$build" >>"$GITHUB_OUTPUT"
 
+  release:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # The exact commit the plan compared, even if main moved since.
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ vars.SOURCE_REPO }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          ref: ${{ needs.plan.outputs.commit }}
+          fetch-depth: 0
+          persist-credentials: false
+
       - uses: actions/setup-python@v7
-        if: steps.plan.outputs.build == 'true'
         with:
           python-version: '3.13'
 
       - uses: actions/setup-node@v7
-        if: steps.plan.outputs.build == 'true'
         with:
           node-version: '24'
 
       - uses: dtolnay/rust-toolchain@stable
-        if: steps.plan.outputs.build == 'true'
 
       - uses: Swatinem/rust-cache@v2
-        if: steps.plan.outputs.build == 'true'
         with:
           workspaces: desktop/src-tauri
 
       - name: Fast tests
-        if: steps.plan.outputs.build == 'true'
         env:
           PYTHONUNBUFFERED: '1'  # piped output: keep test prints in order with the summary
         run: |
           python -m pip install --quiet --disable-pip-version-check -r requirements-widget.txt
-          python -m unittest discover -s tests -q 2>&1 | tail -n 30
+          # The summary, and on a failure every failing test by name (as annotations, so the
+          # run page lists them).
+          log=$(mktemp)  # outside the checkout, in a path Git Bash understands
+          failed() {
+            tail -n 30 "$log"
+            grep -E "$1" "$log" | sed 's/^ */::error title=Failing test::/' || true
+            exit 1
+          }
+          python -m unittest discover -s tests -q >"$log" 2>&1 || failed '^(ERROR|FAIL):'
+          tail -n 30 "$log"
           npm --prefix desktop ci --no-audit --no-fund --loglevel=error
-          npm --prefix desktop test -- --reporter=dot 2>&1 | tail -n 4
+          npm --prefix desktop test -- --reporter=dot --no-color >"$log" 2>&1 || failed '^ *(FAIL|×) '
+          tail -n 4 "$log"
 
       # The full setup carries the game-data pack (about 140 MB): the data repo's copy in its
       # "game-data" release (game-data.yml), else MaplePal's route. It is kept between
       # runs and downloaded again only when the pack changes.
       - name: Game-data pack key
         id: pack
-        if: steps.plan.outputs.build == 'true' && vars.FIELD_GUIDE_CATALOG_URL != ''
+        if: vars.FIELD_GUIDE_CATALOG_URL != ''
         run: |
           data="${{ vars.FIELD_GUIDE_DATA_REPO }}"
           id=$([[ -n $data ]] && curl -fsSL "https://github.com/$data/releases/download/game-data/game-data.json" 2>/dev/null | jq -r '.sha256 // empty' || true)
@@ -128,12 +156,11 @@ jobs:
           restore-keys: game-data-
 
       - name: Build the installers
-        if: steps.plan.outputs.build == 'true'
         env:
           FIELD_GUIDE_GAME_DATA_CACHE: ${{ runner.temp }}/maplepal-game-data
           FIELD_GUIDE_UPDATE_REPO: ${{ github.repository }}
-          FIELD_GUIDE_PREVIOUS_COMMIT: ${{ steps.plan.outputs.previous }}
-          FIELD_GUIDE_ALLOW_TEST: ${{ steps.plan.outputs.test == 'true' && '1' || '0' }}
+          FIELD_GUIDE_PREVIOUS_COMMIT: ${{ needs.plan.outputs.previous }}
+          FIELD_GUIDE_ALLOW_TEST: ${{ needs.plan.outputs.test == 'true' && '1' || '0' }}
           # MaplePal's catalog route: every install downloads its library and game data there.
           FIELD_GUIDE_CATALOG_URL: ${{ vars.FIELD_GUIDE_CATALOG_URL }}
           # The data repo whose "game-data" release installs download from (game-data.yml).
@@ -148,7 +175,6 @@ jobs:
       # VIRUSTOTAL_API_KEY secret) a VirusTotal scan.
       - name: Checksum, attestation and scan
         id: trust
-        if: steps.plan.outputs.build == 'true'
         env:
           VT_KEY: ${{ secrets.VIRUSTOTAL_API_KEY }}
         run: |
@@ -199,18 +225,15 @@ jobs:
             if [[ -n "$scan" ]]; then echo "- [VirusTotal scan]($scan)"; fi
           } >> notes.md
       - uses: actions/attest-build-provenance@v4
-        if: steps.plan.outputs.build == 'true'
         with:
           subject-path: |
             release-out/MaplePal-Field-Guide-setup.exe
             release-out/MaplePal-Field-Guide-update.exe
       # This repository itself, to redraw the README's VirusTotal badge.
       - uses: actions/checkout@v7
-        if: steps.plan.outputs.build == 'true'
         with:
           path: site
       - name: Publish
-        if: steps.plan.outputs.build == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -241,7 +264,7 @@ jobs:
               # The badge links straight to this installer's scan.
               sed -i -E 's#<a href="[^"]*"><img alt="VirusTotal#<a href="${{ steps.trust.outputs.scan }}"><img alt="VirusTotal#' README.md
               # A real release also redraws the "Latest" version badge.
-              [[ "${{ steps.plan.outputs.test }}" == true ]] || python .github/scripts/badge.py version "$1" docs/badges/version.svg
+              [[ "${{ needs.plan.outputs.test }}" == true ]] || python .github/scripts/badge.py version "$1" docs/badges/version.svg
               git add docs/badges/virustotal.svg docs/badges/version.svg README.md
               git diff --cached --quiet && exit 0
               git commit -q -m "Badges for $1"
@@ -252,13 +275,13 @@ jobs:
               echo "::warning::Could not update the VirusTotal badge."
             ) || true
           }
-          if [[ "${{ steps.plan.outputs.test }}" == true ]]; then
+          if [[ "${{ needs.plan.outputs.test }}" == true ]]; then
             tag="test-$(git rev-parse --short HEAD)"
             gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes >/dev/null 2>&1 || true
             gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "${{ github.sha }}" --prerelease \
               --title "Test build v$version" --notes-file release-out/notes.md "${files[@]}"
             echo "Download: https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/MaplePal-Field-Guide-setup.exe"
-            if [[ -z "${{ steps.plan.outputs.previous }}" ]]; then badge "test build v$version"; fi
+            if [[ -z "${{ needs.plan.outputs.previous }}" ]]; then badge "test build v$version"; fi
             exit 0
           fi
           if gh release view "v$version" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
