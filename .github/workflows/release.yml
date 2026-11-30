@@ -165,6 +165,8 @@ jobs:
           FIELD_GUIDE_CATALOG_URL: ${{ vars.FIELD_GUIDE_CATALOG_URL }}
           # The data repo whose "game-data" release installs download from (game-data.yml).
           FIELD_GUIDE_DATA_REPO: ${{ vars.FIELD_GUIDE_DATA_REPO }}
+          # MaplePal's shared price list (https://<host>/v1/market/prices.json.gz); empty = off.
+          FIELD_GUIDE_PRICES_URL: ${{ vars.FIELD_GUIDE_PRICES_URL }}
           TAURI_UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
