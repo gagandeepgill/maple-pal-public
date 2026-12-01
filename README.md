@@ -27,6 +27,8 @@ Look anything up, get directions from where you stand, follow your quests, find 
 
 🧪 **This is a beta.** The Field Guide is new and changes often, so some things may not work yet or may break after a game patch. If something looks off, <a href="https://github.com/gagandeepgill/maple-pal-public/issues/new/choose">let us know</a>. Every report helps.
 
+📄 **License:** MaplePal Field Guide is proprietary, all rights reserved (see [LICENSE](LICENSE)). The source is not public. Do not copy, reverse-engineer or redistribute the app.
+
 <br><br>
 
 <img src="docs/hero.png" alt="The Field guide home, Directions, Training and Prices screens" width="100%">
