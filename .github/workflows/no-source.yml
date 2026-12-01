@@ -1,0 +1,57 @@
+name: No source
+
+# Release-leak guard: this repository only ever holds the README, the licence, docs images
+# and the workflows. The app is built from private source and shipped as release assets.
+# Fails if source files, maps, keys or env files ever land in the tree, or if the release
+# upload list names anything other than installer assets.
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  guard:
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check tracked files
+        run: |
+          bad=0
+          while IFS= read -r f; do
+            case "$f" in
+              README.md|LICENSE|.github/scripts/badge.py) continue ;;
+              .github/workflows/*.yml|.github/ISSUE_TEMPLATE/*.yml) continue ;;
+              docs/*.png|docs/*/*.png|docs/*.svg|docs/*/*.svg) continue ;;
+            esac
+            echo "::error file=$f::Not on the allowlist. Source, keys and data must never be committed to this public repository."
+            bad=1
+          done < <(git ls-files)
+          while IFS= read -r f; do
+            case "$f" in
+              .github/scripts/badge.py) continue ;;
+              *.py|*.pyc|*.pyd|*.ts|*.tsx|*.js|*.jsx|*.mjs|*.rs|*.map|*.env|.env*|*.pem|*.key|*.pfx|*.p12|\
+              Cargo.toml|Cargo.lock|package.json|requirements*.txt|vite.config.*|tauri.conf*|*.sqlite|*.db)
+                echo "::error file=$f::Forbidden file type in the public repository."
+                bad=1 ;;
+            esac
+          done < <(git ls-files)
+          exit $bad
+      - name: Check release upload list
+        run: |
+          # Every file the release uploads must be an installer asset (exe, json, txt, sig, parts).
+          line=$(grep -E '^\s*files=\(' .github/workflows/release.yml || true)
+          if [[ -z $line ]]; then echo "::error::files=(...) line not found in release.yml; update this guard."; exit 1; fi
+          bad=0
+          for item in $(sed -E 's/^\s*files=\(//; s/\)\s*$//' <<<"$line"); do
+            case "$item" in
+              *.exe|*.json|*.txt|*.sig|*/parts/*) ;;
+              *) echo "::error::Release uploads an unexpected file: $item"; bad=1 ;;
+            esac
+          done
+          exit $bad
