@@ -90,7 +90,7 @@ The release page also lists `MaplePal-Field-Guide-update.exe`. That's the smalle
 <ul>
 <li>Captures the MapleStory window, the way OBS or a screenshot tool does, to read the minimap, EXP bar and the item you hover over</li>
 <li>Reads the game's installed files for maps, quests and items</li>
-<li>Connects to GitHub for updates and new game data, to a market site for the prices of items you hover, and to a data server for shared prices (and for the library, if GitHub can't be reached)</li>
+<li>Connects to GitHub for updates and new game data, to a market site for the prices of items you hover, and to a data server for shared prices (and for the library, if GitHub can't be reached). If a reader or the widget fails, it sends the MaplePal server a short error report, which you can turn off</li>
 <li>Saves its data in your own user folder</li>
 </ul>
 </td><td valign="top">
@@ -130,7 +130,13 @@ It checks for a new version every 30 minutes and downloads it in the background.
 <details>
 <summary><b>Is my data uploaded anywhere?</b></summary>
 
-No. Your quest progress, Training history and settings stay on your PC in `%LOCALAPPDATA%\MaplePal\FieldGuide`. Updates and reinstalls never touch them. This repository holds only the installer and its update files. It has no source code and no player data.
+Your quest progress, Training history and settings stay on your PC in `%LOCALAPPDATA%\MaplePal\FieldGuide`. Updates and reinstalls never touch them.
+
+When a reader or the widget fails, it sends a short error report to the MaplePal server: the widget version, which part failed, the type of error and a few recent widget events. It never includes your logs, folder names, character name, chat, screenshots or game images. It's on by default; turn it off in Settings with **Send error reports**. A problem or idea you write in the widget is sent only when you press **Send**. Only the maintainer can read reports.
+
+The [privacy policy](https://maplepal.online/PRIVACY.txt) says exactly what is sent, how long it's kept and how to have it deleted.
+
+This repository holds only the installer and its update files. It has no source code and no player data.
 </details>
 
 <details>
