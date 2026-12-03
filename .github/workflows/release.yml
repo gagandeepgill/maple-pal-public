@@ -298,3 +298,12 @@ jobs:
             | { grep '^test-' || true; } | while read -r old; do
               gh release delete "$old" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes || true
             done
+
+  installer-count:
+    needs: [plan, release]
+    if: needs.plan.outputs.test != 'true'
+    uses: ./.github/workflows/installer-count.yml
+    permissions:
+      contents: write
+    secrets:
+      VIRUSTOTAL_API_KEY: ${{ secrets.VIRUSTOTAL_API_KEY }}
