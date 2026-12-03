@@ -1,0 +1,48 @@
+name: Publish installer scan count
+on:
+  workflow_call:
+    secrets:
+      VIRUSTOTAL_API_KEY:
+        required: true
+  workflow_dispatch:
+  schedule:
+    - cron: '17,47 * * * *'
+
+permissions:
+  contents: write
+concurrency:
+  group: installer-scan-count
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Read the latest setup file report and publish its count
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VT_KEY: ${{ secrets.VIRUSTOTAL_API_KEY }}
+        run: |
+          set -euo pipefail
+          repo="$GITHUB_REPOSITORY"
+          gh api "repos/$repo/releases/latest" > release.json
+          tag=$(jq -er '.tag_name | select(test("^v[0-9]+[.][0-9]+[.][0-9]+$"))' release.json)
+          sha=$(jq -er '.assets[] | select(.name=="MaplePal-Field-Guide-setup.exe") | .digest | capture("^sha256:(?<sha>[a-f0-9]{64})$").sha' release.json)
+          report="https://www.virustotal.com/gui/file/$sha"
+          jq -e --arg link "[VirusTotal scan]($report)" '.body | contains($link)' release.json >/dev/null || exit 0
+          curl -fsS -H "x-apikey: $VT_KEY" "https://www.virustotal.com/api/v3/files/$sha" > report.json
+          jq -e --arg sha "$sha" '.data | .id==$sha and .type=="file" and (.attributes.last_analysis_date | type=="number" and .>0 and .==floor and .<=now)' report.json >/dev/null
+          ratio=$(jq -ce '.data.attributes.last_analysis_stats |
+            [.malicious,.suspicious,.harmless,.undetected] as $v |
+            select($v|all(type=="number" and .>=0 and .==floor)) |
+            {flagged:.malicious,total:($v|add),suspicious:.suspicious}' report.json)
+          if [[ $(jq .suspicious <<<"$ratio") != 0 ]]; then
+            ratio=$(curl -fsS -H "x-apikey: $VT_KEY" "https://www.virustotal.com/api/v3/widget/url?query=$sha" |
+              jq -ce '.data.detection_ratio | {flagged:.detections,total:.total}')
+          fi
+          jq -ce --arg version "$tag" --arg sha "$sha" '
+            select([.flagged,.total]|all(type=="number" and .>=0 and .==floor)) |
+            select(.total>0 and .flagged<=.total) |
+            {version:$version,sha256:$sha,flagged,total,tallyCheckedAt:(now|todateiso8601)}' <<<"$ratio" > installer-count.json
+          gh release upload "$tag" installer-count.json --repo "$repo" --clobber
