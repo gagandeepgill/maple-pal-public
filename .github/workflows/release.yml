@@ -298,6 +298,17 @@ jobs:
             | { grep '^test-' || true; } | while read -r old; do
               gh release delete "$old" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes || true
             done
+          # The page shows only the newest 3 releases (owner, 6 Dec). Installed widgets read only
+          # the newest release (latest.json, its parts and update.exe), so older ones go, tags too.
+          keep=3
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 --exclude-drafts --exclude-pre-releases \
+              --json tagName --jq '.[].tagName' \
+            | { grep -E '^v[0-9]+[.][0-9]+[.][0-9]+$' || true; } | sort -rV | tail -n +$((keep + 1)) \
+            | while read -r old; do
+              [[ $old == "v$version" ]] && continue  # never the release just published
+              gh release delete "$old" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes \
+                || echo "::warning::Could not remove the old release $old"
+            done || echo "::warning::Could not list the old releases; they stay until the next release"
 
   installer-count:
     needs: [plan, release]
