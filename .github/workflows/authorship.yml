@@ -1,7 +1,8 @@
 name: Authorship
 
 # House rule: every commit in this repository is authored and committed by the owner, and
-# commit messages carry no co-author or tool attribution trailers.
+# commit messages carry no co-author or tool attribution trailers. Files carry no tool credit
+# either: no text naming the tool and no content-credential (C2PA) block in pictures.
 
 on:
   push:
@@ -45,3 +46,18 @@ jobs:
             exit 1
           fi
           echo "All $(git rev-list --count HEAD) commits are the owner's, with no attribution trailers."
+      - name: Check files for tool credit
+        run: |
+          # Text files that name the tool or its maker.
+          hits=$(git grep -Ilie 'anthropic' -e 'claude' -- . ':!.github/workflows/authorship.yml' || true)
+          # Pictures with an embedded content-credential block (C2PA caBX chunk).
+          while IFS= read -r f; do
+            if grep -aqE 'caBX|c2pa|anthropic' "$f"; then hits+=$'\n'"$f"; fi
+          done < <(git ls-files -- '*.png' '*.jpg' '*.jpeg' '*.webp' '*.gif')
+          hits=$(echo "$hits" | sed '/^$/d' || true)
+          if [[ -n $hits ]]; then
+            while IFS= read -r f; do echo "::error file=$f::$f carries tool credit (text or picture metadata)."; done <<< "$hits"
+            echo "Remove the text, or strip the picture's metadata (drop its caBX chunk) before committing."
+            exit 1
+          fi
+          echo "No file carries tool credit."
