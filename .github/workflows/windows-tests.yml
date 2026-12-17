@@ -1,0 +1,81 @@
+# Copy to .github/workflows/windows-tests.yml in the PUBLIC downloads repo (not this one).
+# Runs only the tests, on the same free Windows runners as a release, at one private commit:
+# a thread starts it at a PR's head commit while review runs, so a Windows-only failure is found
+# before the merge, not by the next release (docs/release-windows-tests.md). It builds, signs and
+# publishes nothing and holds no signing secret. The public log shows fixed lines only; a failure
+# leaves an encrypted log (tools/release/fast_tests.sh) that read_test_log.py opens privately.
+#
+# Inputs are printed in the public log, so the only input is a 40-character commit id. Never a
+# branch name.
+name: Windows tests
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Full 40-character commit id to test
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-tests-${{ inputs.commit }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-2022]
+    runs-on: ${{ matrix.os }}
+    # Both suites run to the end: Python took 1,187 s here (15 Dec), the widget tests about 10 min.
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check the commit id
+        env:
+          COMMIT: ${{ inputs.commit }}
+        run: '[[ $COMMIT =~ ^[0-9a-f]{40}$ ]] || { echo "The input must be a full 40-character commit id."; exit 1; }'
+
+      # One commit, no history: a deeper fetch lists every branch of the private repo in this log.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ vars.SOURCE_REPO }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          ref: ${{ inputs.commit }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13.15'
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      # The release's own Rust (build job), for the tests that start cargo.
+      - name: Install the tested Rust toolchain
+        run: rustup toolchain install 1.99.1 --profile minimal --no-self-update && rustup override set 1.99.1
+
+      - name: Fast tests
+        env:
+          FIELD_GUIDE_NATIVE_READERS: '1'
+        run: bash tools/release/fast_tests.sh --install
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: test-log-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.os }}
+          path: ${{ runner.temp }}/test-log.bin
+          retention-days: 3
+          if-no-files-found: ignore
