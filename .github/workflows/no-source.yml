@@ -17,7 +17,7 @@ jobs:
     runs-on: ubuntu-slim
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Check tracked files
@@ -25,7 +25,7 @@ jobs:
           bad=0
           while IFS= read -r f; do
             case "$f" in
-              README.md|LICENSE|.github/scripts/badge.py) continue ;;
+              README.md|LICENSE|.github/scripts/badge.py|.github/scripts/sign.py) continue ;;
               .github/workflows/*.yml|.github/ISSUE_TEMPLATE/*.yml) continue ;;
               docs/*.png|docs/*/*.png|docs/*.svg|docs/*/*.svg) continue ;;
             esac
@@ -34,7 +34,7 @@ jobs:
           done < <(git ls-files)
           while IFS= read -r f; do
             case "$f" in
-              .github/scripts/badge.py) continue ;;
+              .github/scripts/badge.py|.github/scripts/sign.py) continue ;;
               *.py|*.pyc|*.pyd|*.ts|*.tsx|*.js|*.jsx|*.mjs|*.rs|*.map|*.env|.env*|*.pem|*.key|*.pfx|*.p12|\
               Cargo.toml|Cargo.lock|package.json|requirements*.txt|vite.config.*|tauri.conf*|*.sqlite|*.db)
                 echo "::error file=$f::Forbidden file type in the public repository."
@@ -42,13 +42,21 @@ jobs:
             esac
           done < <(git ls-files)
           exit $bad
+      - name: Refuse unpinned external actions
+        run: |
+          if grep -hE '^[[:space:]-]*uses:' .github/workflows/*.yml |
+              grep -Ev '^[[:space:]-]*uses: +(\./|[^ @]+@[0-9a-f]{40}( |$))'; then
+            echo 'External actions must use a full commit hash.'
+            exit 1
+          fi
       - name: Check release upload list
         run: |
           # Every file the release uploads must be an installer asset (exe, json, txt, sig, parts).
-          line=$(grep -E '^\s*files=\(' .github/workflows/release.yml || true)
+          line=$(grep -E '^\s*files\+?=\(' .github/workflows/release.yml || true)
           if [[ -z $line ]]; then echo "::error::files=(...) line not found in release.yml; update this guard."; exit 1; fi
           bad=0
-          for item in $(sed -E 's/^\s*files=\(//; s/\)\s*$//' <<<"$line"); do
+          set -f
+          for item in $(sed -E 's/^\s*files\+?=\(//; s/\)\s*$//' <<<"$line"); do
             case "$item" in
               *.exe|*.json|*.txt|*.sig|*/parts/*) ;;
               *) echo "::error::Release uploads an unexpected file: $item"; bad=1 ;;

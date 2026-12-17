@@ -15,9 +15,11 @@ on:
         default: main
 
 permissions:
-  contents: write
-  id-token: write
-  attestations: write
+  contents: read
+
+# Use native readers for both scheduled releases and manual builds.
+env:
+  FIELD_GUIDE_NATIVE_READERS: '1'
 
 concurrency:
   group: release
@@ -26,6 +28,7 @@ concurrency:
 jobs:
   # A one-CPU Linux job decides; the Windows build starts only when there is something to build.
   plan:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-slim
     timeout-minutes: 10
     permissions:
@@ -36,6 +39,7 @@ jobs:
         shell: bash
     outputs:
       build: ${{ steps.plan.outputs.build }}
+      version: ${{ steps.plan.outputs.version }}
       commit: ${{ steps.plan.outputs.commit }}
       previous: ${{ steps.plan.outputs.previous }}
       test: ${{ steps.plan.outputs.test }}
@@ -48,7 +52,7 @@ jobs:
         run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/enable" || echo "::warning::Could not refresh the schedule"
 
       # A read-only deploy key on the private repo; nothing else of it is reachable from here.
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ vars.SOURCE_REPO }}
           ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
@@ -58,44 +62,62 @@ jobs:
 
       - name: Compare main with the newest release
         id: plan
+        env:
+          SOURCE_REF: ${{ inputs.ref || 'main' }}
         run: |
           main=$(git rev-parse HEAD)
-          if [[ "${{ inputs.ref || 'main' }}" != main ]]; then
+          base=$main
+          if [[ "$SOURCE_REF" != main ]]; then
+            base=$(git merge-base HEAD origin/main)
             echo "test=true" >>"$GITHUB_OUTPUT"
+          else
+            [[ "$main" == "$(git rev-parse origin/main)" ]] || exit 1
+            echo "test=false" >>"$GITHUB_OUTPUT"
           fi
+          minor=$(sed -n 's/^version = "\([0-9]*\.[0-9]*\)\..*"/\1/p' desktop/src-tauri/Cargo.toml | head -1)
+          [[ $minor =~ ^[0-9]+\.[0-9]+$ ]]
+          echo "version=$minor.$(git rev-list --count --first-parent "$base")" >>"$GITHUB_OUTPUT"
           released=$(curl -fsSL "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/latest.json" 2>/dev/null | jq -r '.commit // empty' || true)
+          [[ -z $released || $released =~ ^[a-f0-9]{40}$ ]] || exit 1
           echo "previous=$released" >>"$GITHUB_OUTPUT"
           echo "commit=$main" >>"$GITHUB_OUTPUT"
           build=true
           if [[ ! -f tools/release/build-installer.sh ]]; then
             echo "::notice::This commit has no installer script yet; nothing to build."
             build=false
-          elif [[ "${{ inputs.force }}" == true || "${{ inputs.ref || 'main' }}" != main ]]; then
+          elif [[ "${{ inputs.force }}" == true || "$SOURCE_REF" != main ]]; then
             build=true
           elif [[ $main == "$released" ]]; then
             echo "Main is already released."
             build=false
-          elif [[ -n $released ]] && git cat-file -e "$released^{commit}" 2>/dev/null \
-               && ! git diff --name-only "$released" HEAD | grep -E '^(desktop/|vision/|exp_tracker/|quest/|niadb/|navigation/|requirements-widget\.txt|tools/release/)' >/dev/null; then
-            # Only tests, tools or docs changed: players would download the same widget.
-            echo "Nothing players run has changed since the last release."
-            build=false
+          elif [[ -n $released ]] && git cat-file -e "$released^{commit}" 2>/dev/null; then
+            # Include data listed in runtime-files.txt. A diff error must not look like a docs-only change.
+            if git diff --quiet --no-renames "$released" HEAD -- desktop/ vision/ exp_tracker/ quest/ niadb/ navigation/ requirements-widget.txt tools/release/ packages/contracts/market/limits.json; then
+              echo "Nothing players run has changed since the last release."
+              build=false
+            elif [[ $? != 1 ]]; then
+              echo "Could not compare release inputs." >&2
+              exit 1
+            fi
           fi
           echo "build=$build" >>"$GITHUB_OUTPUT"
 
   build:
     needs: plan
+    permissions:
+      contents: read
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+      digest: ${{ steps.upload.outputs.artifact-digest }}
     if: needs.plan.outputs.build == 'true'
     runs-on: windows-latest
     timeout-minutes: 75
-    permissions:
-      contents: read
     defaults:
       run:
         shell: bash
     steps:
       # The exact commit the plan compared, even if main moved since.
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ vars.SOURCE_REPO }}
           ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
@@ -103,60 +125,47 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.13'
+          python-version: '3.13.15'
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
+          package-manager-cache: false
 
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Install the tested Rust toolchain
+        run: rustup toolchain install 1.99.1 --profile minimal --no-self-update && rustup override set 1.99.1
 
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: desktop/src-tauri
-
+      # The private checkout and its build products never enter a public Cargo cache.
       - name: Fast tests
-        id: tests
-        env:
-          PYTHONUNBUFFERED: '1'  # piped output: keep test prints in order with the summary
         run: |
-          python -m pip install --quiet --disable-pip-version-check -r requirements-widget.txt
-          # The summary, and on a failure every failing test by name (as annotations, so the
-          # run page lists them).
-          log=$(mktemp)  # outside the checkout, in a path Git Bash understands
-          failed() {
-            tail -n 30 "$log"
-            grep -E "$1" "$log" | sed 's/^ */::error title=Failing test::/' || true
-            exit 1
-          }
-          python -m unittest discover -s tests -q >"$log" 2>&1 || failed '^(ERROR|FAIL):'
-          tail -n 30 "$log"
+          python -m pip install --quiet --disable-pip-version-check --only-binary=:all: --require-hashes -r tools/release/windows.lock
+          log=$(mktemp)
+          unset GITHUB_STEP_SUMMARY
+          python -m unittest discover -s tests -q >"$log" 2>&1 || { echo 'Python checks failed'; exit 1; }
+          grep -oE '^Ran [1-9][0-9]* tests? in [0-9.]+s' "$log"
           npm --prefix desktop ci --no-audit --no-fund --loglevel=error
-          npm --prefix desktop test -- --reporter=dot --no-color >"$log" 2>&1 || failed '^ *(FAIL|×) '
-          tail -n 4 "$log"
+          npm --prefix desktop test -- --reporter=dot --no-color >"$log" 2>&1 || { echo 'Widget tests failed'; exit 1; }
 
       # The full setup carries the game-data pack (about 140 MB): the data repo's copy in its
       # "game-data" release (game-data.yml), else MaplePal's route. It is kept between
       # runs and downloaded again only when the pack changes.
       - name: Game-data pack key
         id: pack
-        if: vars.FIELD_GUIDE_CATALOG_URL != ''
+        if: needs.plan.outputs.test == 'false' && vars.FIELD_GUIDE_DATA_REPO != ''
+        env:
+          DATA_REPO: ${{ vars.FIELD_GUIDE_DATA_REPO }}
         run: |
-          data="${{ vars.FIELD_GUIDE_DATA_REPO }}"
-          id=$([[ -n $data ]] && curl -fsSL "https://github.com/$data/releases/download/game-data/game-data.json" 2>/dev/null | jq -r '.sha256 // empty' || true)
-          if [[ -z $id ]]; then
-            url="${{ vars.FIELD_GUIDE_CATALOG_URL }}"
-            id=$(curl -fsSI --retry 5 --retry-all-errors "${url%/catalog.json.gz}/game-data.zip" | tr -d '\r' | sed -n 's/^[Ee][Tt][Aa][Gg]: *//p' | tail -n 1)
+          id=$(curl -fsSL "https://github.com/$DATA_REPO/releases/download/game-data/game-data.json" 2>/dev/null | jq -br '.sha256 // empty' || true)
+          if [[ $id =~ ^[a-f0-9]{64}$ ]]; then
+            echo "key=game-data-v2-$id" >>"$GITHUB_OUTPUT"
           fi
-          echo "key=game-data-$(printf %s "$id" | sha256sum | cut -c1-16)" >>"$GITHUB_OUTPUT"
-      - uses: actions/cache@v6
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: steps.pack.outputs.key
         with:
           path: ${{ runner.temp }}/maplepal-game-data
           key: ${{ steps.pack.outputs.key }}
-          restore-keys: game-data-
 
       - name: Build the installers
         env:
@@ -171,20 +180,24 @@ jobs:
           # MaplePal's shared price list (https://<host>/v1/market/prices.json.gz); empty = off.
           FIELD_GUIDE_PRICES_URL: ${{ vars.FIELD_GUIDE_PRICES_URL }}
           TAURI_UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: bash tools/release/build-installer.sh
+        run: |
+          python -I deploy/release/scripts/sign.py check-key
+          bash tools/release/build-installer.sh >"$RUNNER_TEMP/build.log" 2>&1 || { echo 'Installer build failed'; exit 1; }
 
-      # Install check and Publish take this exact build from here (kept a day; it is published
-      # only by the release job below).
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
         with:
-          name: release-out
-          path: release-out
+          name: installers-${{ github.run_id }}-${{ github.run_attempt }}
           retention-days: 1
           compression-level: 0
-          overwrite: true
           if-no-files-found: error
+          path: |
+            release-out/MaplePal-Field-Guide-setup.exe
+            release-out/MaplePal-Field-Guide-update.exe
+            release-out/version.txt
+            release-out/notes.md
+            release-out/parts/parts.json
+            release-out/parts/part-*.zip
 
   # The built setup.exe installed and started the way a player has it, on Windows 11's image and
   # on Windows Server 2022's (Windows 10's generation), under a user folder named with letters
@@ -202,34 +215,57 @@ jobs:
     timeout-minutes: 75
     permissions:
       contents: read
+      actions: read
     defaults:
       run:
         shell: bash
+    env:
+      COMMIT: ${{ needs.plan.outputs.commit }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      DIGEST: ${{ needs.build.outputs.digest }}
     steps:
-      - uses: actions/checkout@v7
+      # Verify the build with the public workflow code before checking out tests.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: site
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13.15'
+      - name: Verify this run's upload and each update part
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT: ${{ needs.build.outputs.artifact }}
+        run: |
+          [[ "$ARTIFACT" =~ ^[0-9]+$ ]]
+          endpoint="repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT"
+          [[ $(gh api "$endpoint" --jq .workflow_run.id) == "$GITHUB_RUN_ID" ]]
+          gh api "$endpoint/zip" >upload.zip
+          python -I site/.github/scripts/sign.py verify
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ vars.SOURCE_REPO }}
           ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
           ref: ${{ needs.plan.outputs.commit }}
+          path: source
           persist-credentials: false
-
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.13'
-
-      - uses: actions/download-artifact@v8
-        with:
-          name: release-out
-          path: release-out
 
       - name: Install and start the widget as a player would
         id: install
+        working-directory: source
         env:
           PYTHONUNBUFFERED: '1'
           PYTHONIOENCODING: utf-8
-        run: python tools/release/install_check.py --setup release-out/MaplePal-Field-Guide-setup.exe
+        run: |
+          # The probe also writes a summary containing logs. Keep both on this runner.
+          unset GITHUB_STEP_SUMMARY
+          flags=()
+          if [[ "$FIELD_GUIDE_NATIVE_READERS" == 1 ]]; then flags+=(--native); fi
+          python tools/release/install_check.py --setup ../release-out/MaplePal-Field-Guide-setup.exe "${flags[@]}" >"$RUNNER_TEMP/install.log" 2>&1 || { echo 'Install or startup failed'; exit 1; }
 
       - name: Point the tests at the installed library
+        working-directory: source
         shell: pwsh
         env:
           DATA: ${{ steps.install.outputs.data }}
@@ -239,57 +275,81 @@ jobs:
           Get-ChildItem local\niadb | Measure-Object | ForEach-Object { "Library files: $($_.Count)" }
 
       - name: Tests with the published game data
+        working-directory: source
         env:
           PYTHONUNBUFFERED: '1'
-          MAPLE_NIADB_ROOT: ${{ github.workspace }}
+          MAPLE_NIADB_ROOT: ${{ github.workspace }}/source
           # Skip reasons that mean the library was not found (tests/test_release_install_check.py).
           GAME_DATA_SKIP: 'local[/\\]niadb|game data|game files|no (local )?catalog|local catalog is not|private catalog is not|feed font|terrain|client-ui|client-[a-z-]+\.json|data pack'
         run: |
-          python -m pip install --quiet --disable-pip-version-check -r requirements-widget.txt
+          python -m pip install --quiet --disable-pip-version-check --only-binary=:all: --require-hashes -r tools/release/windows.lock
           log=$(mktemp)
-          code=0
-          python -m unittest discover -s tests -v >"$log" 2>&1 || code=$?
-          # Why each test skipped, most common first: with the library in place no reason may
-          # name game data, or a wrong junction or root could pass by skipping those tests.
+          unset GITHUB_STEP_SUMMARY
+          python -m unittest discover -s tests -v >"$log" 2>&1 || { echo 'Tests with game data failed'; exit 1; }
+          # Publish only totals. Skip reasons, test names and tracebacks stay private.
+          grep -oE '^Ran [1-9][0-9]* tests? in [0-9.]+s' "$log"
           reasons=$(mktemp)
-          grep -oE "\.\.\. skipped '.*'$" "$log" | sed -E "s/^\.\.\. skipped '(.*)'$/\\1/" | sort | uniq -c | sort -rn >"$reasons" || true
-          echo "Skip reasons with game data on ${{ matrix.os }}:"; cat "$reasons"
-          data_skips=$(grep -iE "$GAME_DATA_SKIP" "$reasons" || true)
-          echo "Tests with game data on ${{ matrix.os }}: $(tail -n 1 "$log")" >>"$GITHUB_STEP_SUMMARY"
-          if (( code != 0 )); then
-            grep -E '^(ERROR|FAIL):' "$log" | sed 's/^ */::error title=Failing test with game data::/' || true
-            tail -n 30 "$log"
+          tr -d '\r' <"$log" | sed -nE 's/^.*\.\.\. skipped (.*)$/\1/p' >"$reasons"
+          if grep -iE "$GAME_DATA_SKIP" "$reasons" >/dev/null; then
+            echo 'A required game-data test was skipped'
             exit 1
-          fi
-          tail -n 3 "$log"
-          if [[ -n $data_skips ]]; then
-            echo "$data_skips" | sed 's/^ */::error title=Game data not used::skipped /'
-            exit 1
+          else
+            [[ $? == 1 ]]  # grep errors also block signing.
           fi
 
   release:
     needs: [plan, build, install-check]
     runs-on: windows-latest
     timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: write
+      id-token: write
+      attestations: write
     defaults:
       run:
         shell: bash
+    env:
+      COMMIT: ${{ needs.plan.outputs.commit }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      DIGEST: ${{ needs.build.outputs.digest }}
     steps:
-      - uses: actions/checkout@v7
+      # Only trusted public scripts on this machine. No checkout of the build's code.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: ${{ vars.SOURCE_REPO }}
-          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
-          ref: ${{ needs.plan.outputs.commit }}
-          persist-credentials: false
+          path: site
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13.15'
+      - name: Verify this run's upload and each update part
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT: ${{ needs.build.outputs.artifact }}
+        run: |
+          [[ "$ARTIFACT" =~ ^[0-9]+$ ]]
+          endpoint="repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT"
+          [[ $(gh api "$endpoint" --jq .workflow_run.id) == "$GITHUB_RUN_ID" ]]
+          gh api "$endpoint/zip" >upload.zip
+          python -I site/.github/scripts/sign.py verify
+          if [[ "${{ needs.plan.outputs.test }}" == false ]]; then
+            latest=$(gh api repos/"$GITHUB_REPOSITORY"/releases/latest --jq .tag_name)
+            python -I site/.github/scripts/sign.py check-version "$latest"
+          fi
 
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.13'
+      - name: Prepare the Windows signer from the pinned Tauri CLI package
+        if: needs.plan.outputs.test == 'false'
+        run: |
+          curl -fsSL --retry 3 https://registry.npmjs.org/@tauri-apps/cli-win32-x64-msvc/-/cli-win32-x64-msvc-2.12.4.tgz -o signer.tgz
+          [[ "$(openssl dgst -sha512 -binary signer.tgz | openssl base64 -A)" == 'DJhDeCqjLDNMWYFy7ZS8cfeAHX2RK0RbQMLiA3bMVVkXRDJ4NBYiHriGqsUhsr9iG41aTb+dJGkFPmPw1gWwVw==' ]]
+          tar -xOzf signer.tgz package/cli.win32-x64-msvc.node >signer.node
 
-      - uses: actions/download-artifact@v8
-        with:
-          name: release-out
-          path: release-out
+      - name: Sign the update and parts list for main only
+        if: needs.plan.outputs.test == 'false'
+        env:
+          TAURI_UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: python -I site/.github/scripts/sign.py sign
 
       # Ways for a player to check the download before running it: a SHA-256 checksum, a
       # signed GitHub attestation that this workflow built it, and (when the repo has a
@@ -345,15 +405,11 @@ jobs:
             echo '- Built by this repository'"'"'s public GitHub Actions workflow, with a signed build attestation: run `gh attestation verify MaplePal-Field-Guide-setup.exe --repo '"$GITHUB_REPOSITORY"'`'
             if [[ -n "$scan" ]]; then echo "- [VirusTotal scan]($scan)"; fi
           } >> notes.md
-      - uses: actions/attest-build-provenance@v4
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
             release-out/MaplePal-Field-Guide-setup.exe
             release-out/MaplePal-Field-Guide-update.exe
-      # This repository itself, to redraw the README's VirusTotal badge.
-      - uses: actions/checkout@v7
-        with:
-          path: site
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
@@ -361,11 +417,10 @@ jobs:
           version=$(cat release-out/version.txt)
           # setup.exe (the download button) carries the game data; update.exe is what the
           # in-app updater fetches (latest.json), without it.
-          files=(release-out/MaplePal-Field-Guide-setup.exe release-out/MaplePal-Field-Guide-update.exe release-out/latest.json release-out/SHA256SUMS.txt)
-          [[ -f release-out/MaplePal-Field-Guide-update.exe.sig ]] && files+=(release-out/MaplePal-Field-Guide-update.exe.sig)
-          # The update as parts (parts.json, its signature and one zip per part): installed
-          # widgets download only the parts that changed.
-          [[ -d release-out/parts ]] && files+=(release-out/parts/*)
+          files=(release-out/MaplePal-Field-Guide-setup.exe release-out/MaplePal-Field-Guide-update.exe release-out/SHA256SUMS.txt)
+          if [[ "${{ needs.plan.outputs.test }}" != true ]]; then
+            files+=(release-out/latest.json release-out/MaplePal-Field-Guide-update.exe.sig release-out/parts/*)
+          fi
           # Point the README's VirusTotal badge at the newest installer's scan: each main
           # release, or a test build while there is no main release yet.
           badge() {
@@ -397,7 +452,7 @@ jobs:
             ) || true
           }
           if [[ "${{ needs.plan.outputs.test }}" == true ]]; then
-            tag="test-$(git rev-parse --short HEAD)"
+            tag="test-${COMMIT:0:7}"
             gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes >/dev/null 2>&1 || true
             gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "${{ github.sha }}" --prerelease \
               --title "Test build v$version" --notes-file release-out/notes.md "${files[@]}"
@@ -409,6 +464,8 @@ jobs:
             echo "v$version is already published."
             exit 0
           fi
+          latest=$(gh api repos/"$GITHUB_REPOSITORY"/releases/latest --jq .tag_name)
+          python -I site/.github/scripts/sign.py check-version "$latest"
           gh release create "v$version" --repo "$GITHUB_REPOSITORY" --target "${{ github.sha }}" \
             --title "MaplePal Field Guide v$version" --notes-file release-out/notes.md --latest "${files[@]}"
           badge "v$version"
@@ -431,7 +488,7 @@ jobs:
 
   installer-count:
     needs: [plan, release]
-    if: needs.plan.outputs.test != 'true'
+    if: needs.plan.outputs.test == 'false'
     uses: ./.github/workflows/installer-count.yml
     permissions:
       contents: write
