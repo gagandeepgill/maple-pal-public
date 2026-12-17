@@ -83,11 +83,13 @@ jobs:
           fi
           echo "build=$build" >>"$GITHUB_OUTPUT"
 
-  release:
+  build:
     needs: plan
     if: needs.plan.outputs.build == 'true'
     runs-on: windows-latest
     timeout-minutes: 75
+    permissions:
+      contents: read
     defaults:
       run:
         shell: bash
@@ -116,6 +118,7 @@ jobs:
           workspaces: desktop/src-tauri
 
       - name: Fast tests
+        id: tests
         env:
           PYTHONUNBUFFERED: '1'  # piped output: keep test prints in order with the summary
         run: |
@@ -171,6 +174,122 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: bash tools/release/build-installer.sh
+
+      # Install check and Publish take this exact build from here (kept a day; it is published
+      # only by the release job below).
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-out
+          path: release-out
+          retention-days: 1
+          compression-level: 0
+          overwrite: true
+          if-no-files-found: error
+
+  # The built setup.exe installed and started the way a player has it, on Windows 11's image and
+  # on Windows Server 2022's (Windows 10's generation), under a user folder named with letters
+  # outside the code page (tools/release/install_check.py). Then the Python tests again with the
+  # library that install unpacked, so the tests that need game data run against the pack players
+  # get. Any failure stops the publish.
+  install-check:
+    needs: [plan, build]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-2022]
+    runs-on: ${{ matrix.os }}
+    # The Python tests alone took 1,187 s on this runner (15 Dec), before the game-data tests run.
+    timeout-minutes: 75
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ vars.SOURCE_REPO }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-out
+          path: release-out
+
+      - name: Install and start the widget as a player would
+        id: install
+        env:
+          PYTHONUNBUFFERED: '1'
+          PYTHONIOENCODING: utf-8
+        run: python tools/release/install_check.py --setup release-out/MaplePal-Field-Guide-setup.exe
+
+      - name: Point the tests at the installed library
+        shell: pwsh
+        env:
+          DATA: ${{ steps.install.outputs.data }}
+        run: |
+          New-Item -ItemType Directory -Force -Path local | Out-Null
+          New-Item -ItemType Junction -Path local\niadb -Target (Join-Path $env:DATA 'local\niadb') | Out-Null
+          Get-ChildItem local\niadb | Measure-Object | ForEach-Object { "Library files: $($_.Count)" }
+
+      - name: Tests with the published game data
+        env:
+          PYTHONUNBUFFERED: '1'
+          MAPLE_NIADB_ROOT: ${{ github.workspace }}
+          # Skip reasons that mean the library was not found (tests/test_release_install_check.py).
+          GAME_DATA_SKIP: 'local[/\\]niadb|game data|game files|no (local )?catalog|local catalog is not|private catalog is not|feed font|terrain|client-ui|client-[a-z-]+\.json|data pack'
+        run: |
+          python -m pip install --quiet --disable-pip-version-check -r requirements-widget.txt
+          log=$(mktemp)
+          code=0
+          python -m unittest discover -s tests -v >"$log" 2>&1 || code=$?
+          # Why each test skipped, most common first: with the library in place no reason may
+          # name game data, or a wrong junction or root could pass by skipping those tests.
+          reasons=$(mktemp)
+          grep -oE "\.\.\. skipped '.*'$" "$log" | sed -E "s/^\.\.\. skipped '(.*)'$/\\1/" | sort | uniq -c | sort -rn >"$reasons" || true
+          echo "Skip reasons with game data on ${{ matrix.os }}:"; cat "$reasons"
+          data_skips=$(grep -iE "$GAME_DATA_SKIP" "$reasons" || true)
+          echo "Tests with game data on ${{ matrix.os }}: $(tail -n 1 "$log")" >>"$GITHUB_STEP_SUMMARY"
+          if (( code != 0 )); then
+            grep -E '^(ERROR|FAIL):' "$log" | sed 's/^ */::error title=Failing test with game data::/' || true
+            tail -n 30 "$log"
+            exit 1
+          fi
+          tail -n 3 "$log"
+          if [[ -n $data_skips ]]; then
+            echo "$data_skips" | sed 's/^ */::error title=Game data not used::skipped /'
+            exit 1
+          fi
+
+  release:
+    needs: [plan, build, install-check]
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ vars.SOURCE_REPO }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-out
+          path: release-out
 
       # Ways for a player to check the download before running it: a SHA-256 checksum, a
       # signed GitHub attestation that this workflow built it, and (when the repo has a
