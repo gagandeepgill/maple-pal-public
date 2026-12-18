@@ -52,13 +52,39 @@ jobs:
         run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/enable" || echo "::warning::Could not refresh the schedule"
 
       # A read-only deploy key on the private repo; nothing else of it is reachable from here.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ vars.SOURCE_REPO }}
-          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
-          ref: ${{ inputs.ref || 'main' }}
-          fetch-depth: 0
-          persist-credentials: false
+      # Quiet fetch of main only (F2/F3): actions/checkout's fetch-depth 0 printed every private
+      # branch name and its checkout printed "HEAD is now at <subject>" in this public log.
+      - name: Fetch the source quietly
+        env:
+          SOURCE_KEY: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_REPO: ${{ vars.SOURCE_REPO }}
+          SOURCE_REF: ${{ inputs.ref || 'main' }}
+          DEST: .
+        shell: bash
+        run: |
+          set -euo pipefail
+          # A ref starting with - would be read as a git option (-v prints every branch).
+          [[ $SOURCE_REF =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] || { echo 'The ref must be a branch name or commit id.'; exit 1; }
+          umask 077
+          temp=$RUNNER_TEMP
+          if command -v cygpath >/dev/null; then temp=$(cygpath -u "$temp"); fi
+          trap 'rm -f "$temp/source_key"' EXIT
+          printf '%s\n' "$SOURCE_KEY" >"$temp/source_key"
+          gh api meta --jq '.ssh_keys[] | "github.com " + .' >"$temp/source_hosts"
+          export GIT_SSH_COMMAND="ssh -i '$temp/source_key' -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$temp/source_hosts'"
+          mkdir -p "$DEST" && cd "$DEST"
+          git -c init.defaultBranch=source init -q .
+          git remote add origin "git@github.com:$SOURCE_REPO.git"
+          git fetch -q --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          if [[ $SOURCE_REF == main ]]; then
+            target=refs/remotes/origin/main
+          else
+            git fetch -q --no-tags origin "$SOURCE_REF"
+            target=FETCH_HEAD
+          fi
+          # A failed checkout lists private file paths; keep only a fixed line. Fetch errors stay visible.
+          git -c advice.detachedHead=false checkout -q --detach "$target" 2>/dev/null || { echo 'Could not check out the source'; exit 1; }
 
       - name: Compare main with the newest release
         id: plan
@@ -116,14 +142,40 @@ jobs:
       run:
         shell: bash
     steps:
+      # Quiet fetch of main only (F2/F3): actions/checkout's fetch-depth 0 printed every private
+      # branch name and its checkout printed "HEAD is now at <subject>" in this public log.
       # The exact commit the plan compared, even if main moved since.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ vars.SOURCE_REPO }}
-          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
-          ref: ${{ needs.plan.outputs.commit }}
-          fetch-depth: 0
-          persist-credentials: false
+      - name: Fetch the source quietly
+        env:
+          SOURCE_KEY: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_REPO: ${{ vars.SOURCE_REPO }}
+          SOURCE_REF: ${{ needs.plan.outputs.commit }}
+          DEST: .
+        shell: bash
+        run: |
+          set -euo pipefail
+          # A ref starting with - would be read as a git option (-v prints every branch).
+          [[ $SOURCE_REF =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] || { echo 'The ref must be a branch name or commit id.'; exit 1; }
+          umask 077
+          temp=$RUNNER_TEMP
+          if command -v cygpath >/dev/null; then temp=$(cygpath -u "$temp"); fi
+          trap 'rm -f "$temp/source_key"' EXIT
+          printf '%s\n' "$SOURCE_KEY" >"$temp/source_key"
+          gh api meta --jq '.ssh_keys[] | "github.com " + .' >"$temp/source_hosts"
+          export GIT_SSH_COMMAND="ssh -i '$temp/source_key' -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$temp/source_hosts'"
+          mkdir -p "$DEST" && cd "$DEST"
+          git -c init.defaultBranch=source init -q .
+          git remote add origin "git@github.com:$SOURCE_REPO.git"
+          git fetch -q --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          if [[ $SOURCE_REF == main ]]; then
+            target=refs/remotes/origin/main
+          else
+            git fetch -q --no-tags origin "$SOURCE_REF"
+            target=FETCH_HEAD
+          fi
+          # A failed checkout lists private file paths; keep only a fixed line. Fetch errors stay visible.
+          git -c advice.detachedHead=false checkout -q --detach "$target" 2>/dev/null || { echo 'Could not check out the source'; exit 1; }
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -138,15 +190,17 @@ jobs:
         run: rustup toolchain install 1.99.1 --profile minimal --no-self-update && rustup override set 1.99.1
 
       # The private checkout and its build products never enter a public Cargo cache.
+      # Both suites run to the end and print fixed lines only; a failure leaves an encrypted log
+      # (tools/release/fast_tests.sh, opened with tools/release/read_test_log.py).
       - name: Fast tests
-        run: |
-          python -m pip install --quiet --disable-pip-version-check --only-binary=:all: --require-hashes -r tools/release/windows.lock
-          log=$(mktemp)
-          unset GITHUB_STEP_SUMMARY
-          python -m unittest discover -s tests -q >"$log" 2>&1 || { echo 'Python checks failed'; exit 1; }
-          grep -oE '^Ran [1-9][0-9]* tests? in [0-9.]+s' "$log"
-          npm --prefix desktop ci --no-audit --no-fund --loglevel=error
-          npm --prefix desktop test -- --reporter=dot --no-color >"$log" 2>&1 || { echo 'Widget tests failed'; exit 1; }
+        run: bash tools/release/fast_tests.sh --install
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: test-log-${{ github.run_id }}-${{ github.run_attempt }}-build
+          path: ${{ runner.temp }}/test-log.bin
+          retention-days: 3
+          if-no-files-found: ignore
 
       # The full setup carries the game-data pack (about 140 MB): the data repo's copy in its
       # "game-data" release (game-data.yml), else MaplePal's route. It is kept between
@@ -243,13 +297,39 @@ jobs:
           gh api "$endpoint/zip" >upload.zip
           python -I site/.github/scripts/sign.py verify
 
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ vars.SOURCE_REPO }}
-          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
-          ref: ${{ needs.plan.outputs.commit }}
-          path: source
-          persist-credentials: false
+      # Quiet fetch of main only (F2/F3): actions/checkout's fetch-depth 0 printed every private
+      # branch name and its checkout printed "HEAD is now at <subject>" in this public log.
+      - name: Fetch the source quietly
+        env:
+          SOURCE_KEY: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_REPO: ${{ vars.SOURCE_REPO }}
+          SOURCE_REF: ${{ needs.plan.outputs.commit }}
+          DEST: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          # A ref starting with - would be read as a git option (-v prints every branch).
+          [[ $SOURCE_REF =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] || { echo 'The ref must be a branch name or commit id.'; exit 1; }
+          umask 077
+          temp=$RUNNER_TEMP
+          if command -v cygpath >/dev/null; then temp=$(cygpath -u "$temp"); fi
+          trap 'rm -f "$temp/source_key"' EXIT
+          printf '%s\n' "$SOURCE_KEY" >"$temp/source_key"
+          gh api meta --jq '.ssh_keys[] | "github.com " + .' >"$temp/source_hosts"
+          export GIT_SSH_COMMAND="ssh -i '$temp/source_key' -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$temp/source_hosts'"
+          mkdir -p "$DEST" && cd "$DEST"
+          git -c init.defaultBranch=source init -q .
+          git remote add origin "git@github.com:$SOURCE_REPO.git"
+          git fetch -q --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          if [[ $SOURCE_REF == main ]]; then
+            target=refs/remotes/origin/main
+          else
+            git fetch -q --no-tags origin "$SOURCE_REF"
+            target=FETCH_HEAD
+          fi
+          # A failed checkout lists private file paths; keep only a fixed line. Fetch errors stay visible.
+          git -c advice.detachedHead=false checkout -q --detach "$target" 2>/dev/null || { echo 'Could not check out the source'; exit 1; }
 
       - name: Install and start the widget as a player would
         id: install
@@ -281,21 +361,15 @@ jobs:
           MAPLE_NIADB_ROOT: ${{ github.workspace }}/source
           # Skip reasons that mean the library was not found (tests/test_release_install_check.py).
           GAME_DATA_SKIP: 'local[/\\]niadb|game data|game files|no (local )?catalog|local catalog is not|private catalog is not|feed font|terrain|client-ui|client-[a-z-]+\.json|data pack'
-        run: |
-          python -m pip install --quiet --disable-pip-version-check --only-binary=:all: --require-hashes -r tools/release/windows.lock
-          log=$(mktemp)
-          unset GITHUB_STEP_SUMMARY
-          python -m unittest discover -s tests -v >"$log" 2>&1 || { echo 'Tests with game data failed'; exit 1; }
-          # Publish only totals. Skip reasons, test names and tracebacks stay private.
-          grep -oE '^Ran [1-9][0-9]* tests? in [0-9.]+s' "$log"
-          reasons=$(mktemp)
-          tr -d '\r' <"$log" | sed -nE 's/^.*\.\.\. skipped (.*)$/\1/p' >"$reasons"
-          if grep -iE "$GAME_DATA_SKIP" "$reasons" >/dev/null; then
-            echo 'A required game-data test was skipped'
-            exit 1
-          else
-            [[ $? == 1 ]]  # grep errors also block signing.
-          fi
+        # Publish only totals. Skip reasons, test names and tracebacks stay private.
+        run: bash tools/release/fast_tests.sh --install --game-data
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: test-log-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.os }}
+          path: ${{ runner.temp }}/test-log.bin
+          retention-days: 3
+          if-no-files-found: ignore
 
   release:
     needs: [plan, build, install-check]
