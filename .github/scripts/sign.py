@@ -19,6 +19,7 @@ REQUIRED = {SETUP, UPDATE, LIST, 'version.txt', 'notes.md'}
 PART = re.compile(r'part-([a-z0-9_-]+)-[a-f0-9]{16}\.zip')
 MAX_BYTES = 1024 ** 3
 RECEIPT = 'verified-release.json'
+FEED = 'latest.json'
 
 
 def require(ok):
@@ -215,23 +216,67 @@ def sign(path, version):
     subprocess.run(['node', '-e', script, str(path), version], check=True, stdin=subprocess.DEVNULL,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     signature = Path(str(path) + '.sig').read_text().strip()
+    check_signature(path, signature, version)
+    return signature
+
+
+def check_signature(path, signature, version):
     # The installed updater requires a version in the signed Minisign comment.
+    require(isinstance(signature, str))
     lines = base64.b64decode(signature, validate=True).decode().splitlines()
     require(len(lines) == 4 and lines[2].startswith('trusted comment: '))
     fields = lines[2].removeprefix('trusted comment: ').split('\t')
     require([f for f in fields if f.startswith('version:')] == ['version:' + version])
     verify_minisign(path, lines)
-    return signature
+
+
+def download_base(repo, version):
+    return f'https://github.com/{repo}/releases/download/v{version}/'
 
 
 def feed(out, version, commit, repo):
-    base = f'https://github.com/{repo}/releases/download/v{version}/'
+    base = download_base(repo, version)
     return {
         'version': version, 'commit': commit, 'notes': (out / 'notes.md').read_text(encoding='utf-8').strip(),
         'pub_date': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
         'platforms': {'windows-x86_64': {'signature': sign(out / UPDATE, version), 'url': base + UPDATE}},
         'parts': {'signature': sign(out / LIST, version), 'url': base + 'parts.json'},
     }
+
+
+def feed_bytes(data):
+    # LF and ASCII on every runner (text mode would write CRLF on Windows).
+    return json.dumps(data, indent=2).encode('ascii')
+
+
+def accept_feed(archive, expected, out, version, commit, repo):
+    """Publish job: take the signing job's feed without its key. Recheck every field and
+    both signatures against the tree this job verified itself, then write the release files."""
+    require(re.fullmatch('(sha256:)?[a-f0-9]{64}', expected) and digest(archive) == expected.removeprefix('sha256:'))
+    with zipfile.ZipFile(archive) as z:
+        infos = z.infolist()
+        require([(i.filename, i.orig_filename) for i in infos] == [(FEED, FEED)])
+        require(infos[0].file_size <= 2 * 1024 ** 2)  # notes.md is at most 1 MiB
+        raw = z.read(FEED)
+    data = json.loads(raw, object_pairs_hook=unique_keys)
+    require(isinstance(data, dict) and data.keys() == {'version', 'commit', 'notes', 'pub_date', 'platforms', 'parts'})
+    # Publish only bytes the signer's own writer would produce: no BOM, other encoding or spacing.
+    require(raw == feed_bytes(data))
+    require(data['version'] == version and data['commit'] == commit)
+    require(data['notes'] == (out / 'notes.md').read_text(encoding='utf-8').strip())
+    require(isinstance(data['pub_date'], str) and re.fullmatch('[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z', data['pub_date']))
+    datetime.strptime(data['pub_date'], '%Y-%m-%dT%H:%M:%SZ')  # a real date and time, else ValueError
+    base = download_base(repo, version)
+    require(isinstance(data['platforms'], dict) and data['platforms'].keys() == {'windows-x86_64'})
+    update, listed = data['platforms']['windows-x86_64'], data['parts']
+    for entry, url in ((update, base + UPDATE), (listed, base + 'parts.json')):
+        require(isinstance(entry, dict) and entry.keys() == {'signature', 'url'} and entry['url'] == url)
+    check_signature(out / UPDATE, update['signature'], version)
+    check_signature(out / LIST, listed['signature'], version)
+    with (out / FEED).open('xb') as stream:
+        stream.write(raw)
+    with Path(str(out / UPDATE) + '.sig').open('x', encoding='ascii') as stream:
+        stream.write(update['signature'])
 
 
 if __name__ == '__main__':
@@ -251,6 +296,11 @@ if __name__ == '__main__':
         check_key()
         check_verified(out, os.environ['DIGEST'], version, commit)
         data = feed(out, version, commit, os.environ['GITHUB_REPOSITORY'])
-        (out / 'latest.json').write_text(json.dumps(data, indent=2), encoding='utf-8')
+        (out / FEED).write_bytes(feed_bytes(data))
+    elif sys.argv[1:] == ['check-feed']:
+        require(not any(k.startswith('TAURI_SIGNING_') for k in os.environ))
+        check_key()
+        check_verified(out, os.environ['DIGEST'], version, commit)
+        accept_feed(Path('feed.zip'), os.environ['FEED_DIGEST'], out, version, commit, os.environ['GITHUB_REPOSITORY'])
     else:
-        sys.exit('Expected verify or sign')
+        sys.exit('Expected verify, sign or check-feed')
