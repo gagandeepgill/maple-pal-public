@@ -1,0 +1,64 @@
+name: Outside probe of the widget's routes
+on:
+  schedule:
+    - cron: '41 7 * * *'
+  workflow_dispatch:
+
+permissions:
+  actions: write  # only to keep its own schedule on
+concurrency:
+  group: outside-probe
+  cancel-in-progress: true
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # GitHub turns off schedules in a repo with no commits for 60 days; enabling resets that (as release.yml).
+      - name: Keep the schedule on
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/probe.yml/enable" || echo "::warning::Could not refresh the schedule"
+
+      - name: Ask each widget route once
+        env:
+          PRICES_URL: ${{ vars.FIELD_GUIDE_PRICES_URL }}
+          CATALOG_URL: ${{ vars.FIELD_GUIDE_CATALOG_URL }}
+        run: |
+          set -uo pipefail
+          prices_path=/v1/market/prices.json.gz
+          catalog_path=/v1/field-guide/catalog.json.gz
+          [[ $PRICES_URL == https://*$prices_path ]] || { echo "::error::FIELD_GUIDE_PRICES_URL is not a price list address"; exit 1; }
+          [[ $CATALOG_URL == https://*$catalog_path ]] || { echo "::error::FIELD_GUIDE_CATALOG_URL is not a catalog address"; exit 1; }
+          market=${PRICES_URL%"$prices_path"}
+          library=${CATALOG_URL%"$catalog_path"}
+          for origin in "$market" "$library"; do echo "::add-mask::${origin#https://}"; done
+          # The Python side names itself as niadb.sync.AGENT, the Rust side as account::AGENT plus its version
+          # (#1586); Cloudflare's "Widgets only on api" rule lets only these two starts through.
+          python_agent='MapleFieldGuide/1.0 (+https://github.com/gagandeepgill)'
+          rust_agent='MaplePal-Field-Guide/0.0.0'
+          failed=0
+          # ask <route name> <allowed codes> <curl arguments...>
+          ask() {
+            local name=$1 allowed=$2 code
+            shift 2
+            code=$(curl -sS -o /dev/null -w '%{http_code}' --proto '=https' --max-time 20 --retry 1 --retry-delay 10 "$@") || code=000
+            if [[ " $allowed " == *" $code "* ]]; then
+              echo "ok   $name: $code"
+            else
+              echo "::error::$name answered $code (wanted $allowed)"
+              failed=1
+            fi
+          }
+          ask 'price list (GET)' 200 -A "$python_agent" -H 'Accept-Encoding: gzip' "$PRICES_URL"
+          ask 'change list (GET)' 200 -A "$rust_agent" "$market/v1/market/changes.json.gz"
+          # An equip with no sold copies is a 404 by contract (market_item.rs), so only a block fails it.
+          ask 'gear file (GET)' '200 404' -A "$rust_agent" "$market/v1/market/gear/1302000.json"
+          ask 'catalog (HEAD)' 200 -I -A "$python_agent" "$CATALOG_URL"
+          ask 'game-data pack (HEAD)' 200 -I -A "$python_agent" "$library/v1/field-guide/game-data.zip"
+          # An empty body is refused by the contract with 400: the route is there and nothing is stored.
+          ask 'observations (empty POST)' 400 -X POST -A "$rust_agent" -H 'Content-Type: application/json' --data-binary '' "$market/v1/market/observations"
+          ask 'trouble report (empty POST)' 400 -X POST -A "$rust_agent" -H 'Content-Type: application/json' --data-binary '' "$market/v1/reports/incident"
+          exit $failed
