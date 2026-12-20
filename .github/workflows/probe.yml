@@ -58,6 +58,103 @@ jobs:
           ask 'gear file (GET)' '200 404' -A "$rust_agent" "$market/v1/market/gear/1302000.json"
           ask 'catalog (HEAD)' 200 -I -A "$python_agent" "$CATALOG_URL"
           ask 'game-data pack (HEAD)' 200 -I -A "$python_agent" "$library/v1/field-guide/game-data.zip"
+          # The files listing (P9, #1611) must follow the plain routes: each entry's server_etag names the
+          # file the listing copied, so one that still differs 90 minutes after its plain file changed means
+          # the copy job stopped. Pack, catalog, maps and art index; W/ and plain ETags count the same
+          # (#1617 review N4). The listed pack copy must answer. 429 and 5xx get one retry, as curl's.
+          python3 -I - "$library" "$python_agent" <<'PY' || failed=1
+          import email.utils, http.client, json, re, sys, time, urllib.error, urllib.request
+          origin, agent = sys.argv[1], sys.argv[2]
+          LAG = 90 * 60
+          AGAIN = {429, 500, 502, 503, 504}
+          # listing key: (its name in the lines printed, the plain route it copies)
+          PLAIN = {'pack': ('pack', '/v1/field-guide/game-data.zip'),
+                   'catalog': ('catalog', '/v1/field-guide/catalog.json.gz'),
+                   'maps': ('maps', '/v1/field-guide/maps.json'),
+                   'art': ('art index', '/v1/field-guide/art/index.json')}
+
+          class Stay(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None  # MaplePal's routes never redirect; a 3xx is reported as it is
+
+          opener = urllib.request.build_opener(Stay)
+
+          def ask(path, method):
+              request = urllib.request.Request(origin + path, method=method, headers={'User-Agent': agent})
+              for attempt in (1, 2):
+                  try:
+                      with opener.open(request, timeout=20) as response:
+                          return response.status, response.headers, response.read(64 * 1024 + 1)
+                  except urllib.error.HTTPError as error:
+                      answer = (error.code, error.headers or {}, b'')
+                      if error.code not in AGAIN:
+                          return answer
+                  except (OSError, ValueError, http.client.HTTPException):
+                      answer = (0, {}, b'')  # like curl's 000; its own error text could name the address
+                  if attempt == 1:
+                      time.sleep(10)
+              return answer
+
+          def same(a, b):
+              return a.removeprefix('W/') == b.removeprefix('W/')
+
+          failed = 0
+
+          def error(message):
+              global failed
+              print(f'::error::{message}')
+              failed = 1
+
+          def follows(name, path, listed):
+              """The listed server_etag is the plain file's, or the plain file changed under 90 minutes ago."""
+              code, headers, _ = ask(path, 'HEAD')
+              plain = headers.get('ETag') if code == 200 else None
+              if not plain:
+                  return error(f'plain {name} (HEAD) answered {code} with no ETag to compare')
+              if same(plain, listed):
+                  return print(f'ok   files listing {name}: same as the plain route')
+              try:
+                  behind = time.time() - email.utils.parsedate_to_datetime(headers.get('Last-Modified')).timestamp()
+              except (TypeError, ValueError):
+                  return error(f'files listing {name} differs and the plain {name} sent no Last-Modified')
+              if behind > LAG:
+                  error(f'files listing {name} is older, {behind / 60:.0f} minutes after the plain {name} changed (wanted under 90)')
+              else:
+                  print(f'ok   files listing {name}: catching up, {behind / 60:.0f} minutes after the plain {name} changed')
+
+          code, _, raw = ask('/v1/field-guide/files/game-data.json', 'GET')
+          if code != 200:
+              error(f'files listing (GET) answered {code} (wanted 200)')
+              sys.exit(1)
+          try:
+              listing = json.loads(raw) if len(raw) <= 64 * 1024 else None
+          except ValueError:
+              listing = None
+          ok = (isinstance(listing, dict) and isinstance(listing.get('file'), str)
+                and re.fullmatch(r'game-data-[0-9a-f]{16}\.zip', listing['file'])
+                and isinstance(listing.get('sha256'), str) and re.fullmatch(r'[0-9a-f]{64}', listing['sha256'])
+                and listing['file'][10:26] == listing['sha256'][:16]
+                and isinstance(listing.get('server_etag'), str) and listing['server_etag'])
+          if not ok:
+              error('files listing (GET) is not a game-data listing')
+              sys.exit(1)
+
+          for key, (name, path) in PLAIN.items():
+              entry = listing if key == 'pack' else listing.get(key)
+              if entry is None:
+                  continue  # not listed: widgets use the plain route for it
+              if not (isinstance(entry, dict) and isinstance(entry.get('server_etag'), str) and entry['server_etag']):
+                  error(f'files listing {name} has no server_etag')
+                  continue
+              follows(name, path, entry['server_etag'])
+
+          code, _, _ = ask('/v1/field-guide/files/' + listing['file'], 'HEAD')
+          if code == 200:
+              print('ok   listed pack copy (HEAD): 200')
+          else:
+              error(f'listed pack copy (HEAD) answered {code} (wanted 200)')
+          sys.exit(failed)
+          PY
           # An empty body is refused by the contract with 400: the route is there and nothing is stored.
           ask 'observations (empty POST)' 400 -X POST -A "$rust_agent" -H 'Content-Type: application/json' --data-binary '' "$market/v1/market/observations"
           ask 'trouble report (empty POST)' 400 -X POST -A "$rust_agent" -H 'Content-Type: application/json' --data-binary '' "$market/v1/reports/incident"
