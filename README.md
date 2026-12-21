@@ -99,7 +99,7 @@ The release page also lists `MaplePal-Field-Guide-update.exe`. That's the smalle
 <li>Read or change the game's memory, or inject anything into the game</li>
 <li>Press keys or click for you (no botting or macros)</li>
 <li>Ask for your Nexon or MapleStory login</li>
-<li>Send your quests, Training history or settings anywhere</li>
+<li>Send your quests, saved Training history or settings anywhere</li>
 </ul>
 </td></tr>
 </table>
@@ -135,6 +135,8 @@ Your quest progress, Training history and settings stay on your PC in `%LOCALAPP
 When a reader or the widget fails, it sends a short error report to the MaplePal server: the widget version, which part failed, the type of error and a few recent widget events. It never includes your logs, folder names, character name, chat, screenshots or game images. It's on by default; turn it off in Settings with **Send error reports**. A problem or idea you write in the widget is sent only when you press **Send**. Only the maintainer can read reports.
 
 One more thing is shared: when you open a player's shop, the widget sends what it read in the shop window (items, prices, stock, the shop's title and Free Market room) to the MaplePal server, so every player gets fair prices. This is always on. It never sends your character name (except on your own shop), chat, screenshots or anything else on your screen. Each PC signs what it sends with a random key that isn't tied to you, and the server never stores your IP address. Raw readings are deleted after 30 days.
+
+Training is shared the same way: when a Training visit to a map ends after 2 minutes or more, the widget sends that visit's numbers (map, time, level, job, EXP, kills, loot, potions and your build's totals), never your name, chat or pictures. Your history stays on your PC, and nothing is sent back.
 
 The [privacy policy](https://maplepal.online/PRIVACY.txt) says exactly what is sent, how long it's kept and how to have it deleted.
 
