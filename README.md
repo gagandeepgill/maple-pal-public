@@ -9,6 +9,10 @@ Look anything up, get directions from where you stand, follow your quests, find 
 
 <a href="https://github.com/gagandeepgill/maple-pal-public/releases/latest/download/MaplePal-Field-Guide-setup.exe"><img alt="Download for Windows (setup.exe)" src="docs/badges/download.svg" height="44"></a>
 
+<a href="https://maplepal.online/client">See it at work</a> &nbsp;·&nbsp; <a href="https://maplepal.online/guide">Open the guide in your browser</a>
+
+**One at a time.** Use the widget or the browser guide beside the game, never both at once, and the guide in one browser only: both read the same screen.
+
 > **Fan-made, not endorsed by NEXON. Use at your own risk.**
 >
 > MaplePal Field Guide is a fan tool, not made, approved or endorsed by NEXON. MapleStory is a trademark of NEXON.
@@ -82,6 +86,14 @@ Hover over an item in MapleStory and its MaplePal price shows up in the widget, 
 
 The release page also lists `MaplePal-Field-Guide-update.exe`. That's the smaller file the widget uses to update itself, without the library, so always install from `setup.exe`.
 
+### Rather not install?
+
+The guide also runs in your browser: **[open the guide](https://maplepal.online/guide)**. Use it by hand, or let **Follow me** read the game window you share, in Chrome or Edge on a PC. It has the library, Directions, quests, Training and Prices. Focus mode, Open with MapleStory and anything marked Experimental are in the widget only.
+
+For Follow me, **set UI Size to Ideal Ratio** in the game's Settings. At Default Ratio only your map's name, level, EXP, pickups, quest steps and potion counts are read for now; shop titles need Ideal Ratio. (The widget works at any UI Size.)
+
+Close the Field Guide widget first: one or the other beside the game, never both, and the guide in one browser only.
+
 ## Is it safe?
 
 <table>
@@ -90,7 +102,7 @@ The release page also lists `MaplePal-Field-Guide-update.exe`. That's the smalle
 <ul>
 <li>Captures the MapleStory window, the way OBS or a screenshot tool does, to read the minimap, EXP bar and the item you hover over</li>
 <li>Reads the game's installed files for maps, quests and items</li>
-<li>Connects to GitHub for updates and new game data, to a market site for the prices of items you hover, and to the MaplePal server for shared prices (and for the library, if GitHub can't be reached). It sends the MaplePal server what it reads in the player shops you open, so prices stay fair for everyone, and a short error report if something fails, which you can turn off</li>
+<li>Connects to GitHub for updates and new game data, to a market site for the prices of items you hover, and to the MaplePal server for shared prices (and for the library, if GitHub can't be reached). It sends the MaplePal server what it reads in the player shops you open, so prices stay fair for everyone, the numbers from each Training visit of 2 minutes or more, and a short error report if something fails, which you can turn off</li>
 <li>Saves its data in your own user folder</li>
 </ul>
 </td><td valign="top">
@@ -103,6 +115,8 @@ The release page also lists `MaplePal-Field-Guide-update.exe`. That's the smalle
 </ul>
 </td></tr>
 </table>
+
+**In the browser guide:** the game picture never leaves your PC. When you open a shop in the Free Market, what it sells (item, price and stock), its title, the room and your game world go to MaplePal's price list. Your own shop goes the same way and may be marked as yours, under this browser's random key. The numbers from each Follow me Training visit of 2 minutes or more are shared too. Never your name, your character, a picture or your chat. If something fails, it sends a short error report, which you can turn off in Settings. The [privacy policy](https://maplepal.online/PRIVACY.txt) says exactly what goes.
 
 **Check the download yourself**
 
