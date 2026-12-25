@@ -1,0 +1,74 @@
+name: Linux tests
+run-name: ${{ inputs.commit }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Full 40-character commit id to test
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [5, 6]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check the commit id
+        env:
+          COMMIT: ${{ inputs.commit }}
+        run: '[[ $COMMIT =~ ^[0-9a-f]{40}$ ]] || { echo "The input must be a full 40-character commit id."; exit 1; }'
+
+      - name: Get the commit
+        env:
+          SOURCE_KEY: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          set -euo pipefail
+          umask 077
+          temp=$RUNNER_TEMP
+          trap 'rm -f "$temp/source_key"' EXIT
+          printf '%s\n' "$SOURCE_KEY" >"$temp/source_key"
+          gh api meta --jq '.ssh_keys[] | "github.com " + .' >"$temp/source_hosts"
+          export GIT_SSH_COMMAND="ssh -i '$temp/source_key' -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$temp/source_hosts'"
+          hello=$(eval "$GIT_SSH_COMMAND -T git@github.com" 2>&1 || true)
+          [[ $hello =~ Hi\ ([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)! ]] || { echo 'Could not reach the source'; exit 1; }
+          git -c init.defaultBranch=source init -q .
+          git remote add origin "git@github.com:${BASH_REMATCH[1]}.git"
+          git fetch -q --no-tags --depth 1 origin "$COMMIT" 2>/dev/null \
+            && git -c advice.detachedHead=false checkout -q --detach FETCH_HEAD 2>/dev/null \
+            || { echo 'Could not get the commit'; exit 1; }
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Tests
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          [[ -f ci.sh ]] || { echo 'This commit is too old'; exit 1; }
+          bash ci.sh "$PART"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: test-log-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.part }}
+          path: ${{ runner.temp }}/test-log.bin
+          retention-days: 3
+          if-no-files-found: ignore
