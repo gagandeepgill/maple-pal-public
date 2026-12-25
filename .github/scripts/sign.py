@@ -51,6 +51,9 @@ def require_native_readers(files):
         rel = path.removeprefix('runtime/app/')
         if rel in ('catalog-source.json', 'price-source.json', 'packages/contracts/market/limits.json'):
             continue
+        if rel == 'AGENTS.md':  # the notice to AI tools (tools/release/stage_app.py): this one name, and no room for a program
+            require(0 < record['size'] <= 8192)
+            continue
         package, _, filename = rel.partition('/')
         require(package in packages and record['size'] > 0)
         if filename.endswith('.pyc'):
