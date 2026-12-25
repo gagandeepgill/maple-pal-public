@@ -66,25 +66,12 @@ jobs:
           node-version: '24'
           package-manager-cache: false
 
-      - name: Install the toolchain
-        run: rustup toolchain install 1.99.1 --profile minimal --no-self-update && rustup override set 1.99.1
-
       - name: Tests
         env:
           PART: ${{ matrix.part }}
         run: |
-          parts=0
-          grep -q -e '--part' tools/release/fast_tests.sh || parts=$?
-          if [[ $parts == 0 ]]; then
-            bash tools/release/fast_tests.sh --install --part "$PART"
-          elif [[ $parts != 1 ]]; then
-            echo 'Could not read the script'
-            exit 1
-          elif [[ $PART == 1 ]]; then
-            bash tools/release/fast_tests.sh --install
-          else
-            echo 'Part 1 runs everything at this commit.'
-          fi
+          [[ -f ci.sh ]] || { echo 'This commit is too old'; exit 1; }
+          bash ci.sh "$PART"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
