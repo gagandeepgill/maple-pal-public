@@ -220,13 +220,6 @@ jobs:
       # (tools/release/fast_tests.sh, opened with tools/release/read_test_log.py).
       - name: Fast tests
         run: bash tools/release/fast_tests.sh --install
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: failure()
-        with:
-          name: test-log-${{ github.run_id }}-${{ github.run_attempt }}-build
-          path: ${{ runner.temp }}/test-log.bin
-          retention-days: 3
-          if-no-files-found: ignore
 
       # The full setup carries the game-data pack (about 140 MB): the data repo's copy in its
       # "game-data" release (game-data.yml), else MaplePal's route. It is kept between
@@ -262,7 +255,20 @@ jobs:
           TAURI_UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY }}
         run: |
           python -I deploy/release/scripts/sign.py check-key
-          bash tools/release/build-installer.sh >"$RUNNER_TEMP/build.log" 2>&1 || { echo 'Installer build failed'; exit 1; }
+          bash tools/release/build-installer.sh >"$RUNNER_TEMP/build.log" 2>&1 || {
+            echo 'Installer build failed'
+            bash tools/release/private_log.sh "$RUNNER_TEMP/build.log" 2>/dev/null || true
+            exit 1
+          }
+
+      # The failed tests' or the failed build's own log, encrypted.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: test-log-${{ github.run_id }}-${{ github.run_attempt }}-build
+          path: ${{ runner.temp }}/test-log.bin
+          retention-days: 3
+          if-no-files-found: ignore
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: upload
@@ -364,11 +370,15 @@ jobs:
           PYTHONUNBUFFERED: '1'
           PYTHONIOENCODING: utf-8
         run: |
-          # The probe also writes a summary containing logs. Keep both on this runner.
+          # The probe also writes a summary containing logs. Neither is public: a failure's log goes out encrypted.
           unset GITHUB_STEP_SUMMARY
           flags=()
           if [[ "$FIELD_GUIDE_NATIVE_READERS" == 1 ]]; then flags+=(--native); fi
-          python tools/release/install_check.py --setup ../release-out/MaplePal-Field-Guide-setup.exe "${flags[@]}" >"$RUNNER_TEMP/install.log" 2>&1 || { echo 'Install or startup failed'; exit 1; }
+          python tools/release/install_check.py --setup ../release-out/MaplePal-Field-Guide-setup.exe "${flags[@]}" >"$RUNNER_TEMP/install.log" 2>&1 || {
+            echo 'Install or startup failed'
+            bash tools/release/private_log.sh "$RUNNER_TEMP/install.log" 2>/dev/null || true
+            exit 1
+          }
 
       - name: Point the tests at the installed library
         working-directory: source
